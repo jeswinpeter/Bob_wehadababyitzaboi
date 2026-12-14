@@ -1,0 +1,6 @@
+# Optional dependencies for live mic capture and local audio AI models
+sounddevice>=0.4.6
+onnxruntime>=1.17.0
+# Install one (or both) of the following offline ASR/KWS backends:
+sherpa-onnx>=1.10.0
+vosk>=0.3.45
