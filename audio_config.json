@@ -1,10 +1,10 @@
 {
   "sample_rate": 16000,
   "chunk_samples": 512,
-  "ring_buffer_seconds": 3.0,
+  "ring_buffer_seconds": 6.0,
   "yamnet_hop_samples": 8000,
   "vad_model_path": "models/audio/silero_vad.onnx",
-  "vad_threshold": 0.5,
+  "vad_threshold": 0.35,
   "asr_backend": "vosk",
   "vosk_model_dir": "models/audio/vosk-model-small-en-us-0.15",
   "help_phrases": {
@@ -19,8 +19,8 @@
     "i am okay",
     "false alarm"
   ],
-  "kws_min_confidence": 0.6,
-  "kws_cooldown_seconds": 3.0,
+  "kws_min_confidence": 0.4,
+  "kws_cooldown_seconds": 1.0,
   "silence_reset_chunks": 15,
   "yamnet_model_path": "models/audio/yamnet.onnx",
   "yamnet_class_map_path": "models/audio/yamnet_class_map.csv",
@@ -30,10 +30,10 @@
     "prolonged_cry": 0.45,
     "glass_break": 0.55
   },
-  "distress_cooldown_seconds": 3.0,
+  "distress_cooldown_seconds": 1.0,
   "cry_window_seconds": 10.0,
   "cry_min_hits": 4,
-  "confirmation_window_s": 15.0,
+  "confirmation_window_s": 35.0,
   "min_cancel_confidence": 0.6,
   "mic_device": null,
   "events_log_path": "outputs/audio_events.jsonl"

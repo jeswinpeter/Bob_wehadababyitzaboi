@@ -349,11 +349,13 @@ class AudioPipeline:
         t0 = time.time() if start_time is None else start_time
         chunk_dt = self.config.chunk_samples / float(self.config.sample_rate)
         all_events: list[AudioEvent] = []
+        last_ts = t0
 
         try:
             for idx, chunk in enumerate(reader.iter_chunks()):
-                ts = t0 + idx * chunk_dt
-                all_events.extend(self.process_chunk(chunk, timestamp=ts))
+                last_ts = t0 + idx * chunk_dt
+                all_events.extend(self.process_chunk(chunk, timestamp=last_ts))
+            all_events.extend(self.kws.flush(timestamp=last_ts))
         finally:
             self.ring_buffer.clear()
 
@@ -440,6 +442,11 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="Optional JSONL path for AD-2 metadata-only event logging.",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print AD-2-safe runtime diagnostics (VAD state, RMS level).",
+    )
     return parser.parse_args()
 
 
@@ -490,8 +497,39 @@ def main() -> int:
         pipeline = AudioPipeline(cfg, on_escalate=_on_escalate, on_cancel=_on_cancel)
         pipeline.event_bus.subscribe("*", _print_event)
 
+        if args.verbose:
+            orig_process_chunk = pipeline.process_chunk
+            last_diag = [0.0]
+            prev_in_speech = [False]
+
+            def _verbose_process_chunk(
+                chunk: np.ndarray,
+                timestamp: float | None = None,
+                *,
+                write_to_ring_buffer: bool = True,
+            ) -> list[AudioEvent]:
+                events = orig_process_chunk(
+                    chunk, timestamp=timestamp, write_to_ring_buffer=write_to_ring_buffer
+                )
+                now = time.monotonic()
+                in_speech = pipeline.kws._in_speech
+                if in_speech != prev_in_speech[0]:
+                    prev_in_speech[0] = in_speech
+                    print(f"[DIAG] vad_active={in_speech}", flush=True)
+                if now - last_diag[0] >= 2.0:
+                    last_diag[0] = now
+                    rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float32))))
+                    print(f"[DIAG] mic_rms={rms:.5f} vad_active={in_speech}", flush=True)
+                return events
+
+            pipeline.process_chunk = _verbose_process_chunk  # type: ignore[method-assign]
+
         if args.wav is not None:
-            pipeline.process_wav(args.wav)
+            events = pipeline.process_wav(args.wav)
+            print(
+                f"[WAV] Processed {args.wav} -> {len(events)} event(s) emitted.",
+                flush=True,
+            )
             pipeline.stop()
             return 0
 

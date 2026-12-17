@@ -70,13 +70,15 @@ class YAMNetONNXClassifier:
             str(self.model_path),
             providers=["CPUExecutionProvider"],
         )
-        self._input_name = self._session.get_inputs()[0].name
+        input_info = self._session.get_inputs()[0]
+        self._input_name = input_info.name
+        self._input_shape = input_info.shape
         self._scores_output_idx = self._find_scores_output_index()
 
     def _find_scores_output_index(self) -> int:
         outputs = self._session.get_outputs()
         for idx, out in enumerate(outputs):
-            if out.name.lower() == "scores":
+            if out.name.lower() in {"scores", "class_scores"}:
                 return idx
         for idx, out in enumerate(outputs):
             shape = out.shape
@@ -94,11 +96,77 @@ class YAMNetONNXClassifier:
         elif audio.shape[0] > YAMNET_INPUT_SAMPLES:
             audio = audio[-YAMNET_INPUT_SAMPLES:]
 
-        outputs = self._session.run(None, {self._input_name: audio})
+        if len(self._input_shape) == 4:
+            model_input = _waveform_to_log_mel_patch(audio)[np.newaxis, np.newaxis, :, :]
+        elif len(self._input_shape) == 2:
+            model_input = audio[np.newaxis, :]
+        else:
+            model_input = audio
+
+        outputs = self._session.run(None, {self._input_name: model_input})
         scores = np.asarray(outputs[self._scores_output_idx], dtype=np.float32)
         if scores.ndim > 1:
             scores = scores.mean(axis=0)
         return scores
+
+
+def _hz_to_mel(hz: np.ndarray | float) -> np.ndarray | float:
+    return 1127.0 * np.log(1.0 + np.asarray(hz, dtype=np.float64) / 700.0)
+
+
+def _yamnet_mel_filterbank(
+    num_mel_bins: int = 64,
+    num_spectrogram_bins: int = 257,
+    sample_rate: int = 16_000,
+    lower_edge_hertz: float = 125.0,
+    upper_edge_hertz: float = 7_500.0,
+) -> np.ndarray:
+    """Build YAMNet's linear-to-mel weighting matrix (num_spectrogram_bins, num_mel_bins)."""
+    nyquist_hertz = sample_rate / 2.0
+    linear_frequencies = np.linspace(0.0, nyquist_hertz, num_spectrogram_bins)
+    spectrogram_bins_mel = _hz_to_mel(linear_frequencies)[:, np.newaxis]
+
+    band_edges_mel = np.linspace(
+        _hz_to_mel(lower_edge_hertz),
+        _hz_to_mel(upper_edge_hertz),
+        num_mel_bins + 2,
+    )
+    lower_edge_mel = band_edges_mel[:-2][np.newaxis, :]
+    center_mel = band_edges_mel[1:-1][np.newaxis, :]
+    upper_edge_mel = band_edges_mel[2:][np.newaxis, :]
+
+    lower_slopes = (spectrogram_bins_mel - lower_edge_mel) / (center_mel - lower_edge_mel)
+    upper_slopes = (upper_edge_mel - spectrogram_bins_mel) / (upper_edge_mel - center_mel)
+    mel_weights = np.maximum(0.0, np.minimum(lower_slopes, upper_slopes))
+    mel_weights[0, :] = 0.0
+    return mel_weights.astype(np.float32)
+
+
+_YAMNET_HANN_WINDOW = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(400) / 400.0)).astype(
+    np.float32
+)
+_YAMNET_MEL_MATRIX = _yamnet_mel_filterbank()
+
+
+def _waveform_to_log_mel_patch(audio: np.ndarray) -> np.ndarray:
+    """Convert 15,600-sample 16 kHz mono float32 audio into a (96, 64) log-mel patch."""
+    win_length = 400
+    hop_length = 160
+    num_frames = 96
+    required_samples = win_length + (num_frames - 1) * hop_length  # 15,600
+    if audio.shape[0] < required_samples:
+        padded = np.zeros(required_samples, dtype=np.float32)
+        padded[-audio.shape[0] :] = audio
+        audio = padded
+
+    # Stride-free framing for 96 windows of 400 samples at hop 160
+    frame_starts = np.arange(num_frames)[:, np.newaxis] * hop_length
+    indices = frame_starts + np.arange(win_length)[np.newaxis, :]
+    frames = audio[indices] * _YAMNET_HANN_WINDOW[np.newaxis, :]
+
+    magnitude = np.abs(np.fft.rfft(frames, n=512, axis=-1)).astype(np.float32)
+    mel_spec = magnitude @ _YAMNET_MEL_MATRIX
+    return np.log(mel_spec + 0.001).astype(np.float32)
 
 
 def load_yamnet_class_map(csv_path: Path | str) -> dict[str, tuple[int, ...]]:

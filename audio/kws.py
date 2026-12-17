@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -74,24 +75,31 @@ class SileroVAD:
             str(self.model_path),
             providers=["CPUExecutionProvider"],
         )
-        # Silero VAD v5 state tensor shape: (2, 1, 128)
+        # Silero VAD v5 state tensor shape: (2, 1, 128) and 64-sample context at 16 kHz
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._sr = np.array(sample_rate, dtype=np.int64)
+        self._context_size = 64 if sample_rate == 16_000 else 32
+        self._context = np.zeros((1, self._context_size), dtype=np.float32)
 
     def reset_states(self) -> None:
         """Reset recurrent VAD state."""
         self._state.fill(0.0)
+        self._context.fill(0.0)
 
     def is_speech(self, chunk: np.ndarray) -> bool:
         """Run Silero VAD on a 512-sample (at 16 kHz) float32 chunk."""
         audio = np.asarray(chunk, dtype=np.float32).reshape(1, -1)
+        if audio.shape[1] == 0:
+            return False
+        model_input = np.concatenate([self._context, audio], axis=1)
         ort_inputs = {
-            "input": audio,
+            "input": model_input,
             "state": self._state,
             "sr": self._sr,
         }
         out, new_state = self._session.run(None, ort_inputs)
         self._state = new_state
+        self._context = model_input[:, -self._context_size :]
         prob = float(np.squeeze(out))
         return prob >= self.threshold
 
@@ -134,6 +142,14 @@ class VoskRecognizer:
         pcm16 = np.clip(chunk * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
         is_final = self._recognizer.AcceptWaveform(pcm16)
         raw = self._recognizer.Result() if is_final else self._recognizer.PartialResult()
+        return self._parse_vosk_json(raw, is_final=is_final)
+
+    def finalize(self) -> tuple[str, float] | None:
+        """Flush buffered audio and return the final Vosk recognition result."""
+        return self._parse_vosk_json(self._recognizer.FinalResult(), is_final=True)
+
+    @staticmethod
+    def _parse_vosk_json(raw: str, *, is_final: bool) -> tuple[str, float] | None:
         data: dict[str, Any] = json.loads(raw)
         text = data.get("text") or data.get("partial") or ""
         if not text:
@@ -220,6 +236,7 @@ class KeywordConfig:
     min_confidence: float = 0.6
     cooldown_seconds: float = 3.0
     silence_reset_chunks: int = 15
+    pre_speech_chunks: int = 10
 
 
 class KeywordSpotter:
@@ -237,6 +254,10 @@ class KeywordSpotter:
         self.event_bus = event_bus
         self.config = config or KeywordConfig()
         self._silence_count = 0
+        self._in_speech = False
+        self._pre_roll: deque[np.ndarray] = deque(
+            maxlen=max(0, self.config.pre_speech_chunks)
+        )
         self._last_emitted: dict[str, float] = {}
 
     def _matches_any(self, transcript: str, phrases: list[str]) -> bool:
@@ -256,18 +277,9 @@ class KeywordSpotter:
         self._last_emitted[key] = now
         return True
 
-    def process_chunk(self, chunk: np.ndarray, timestamp: float | None = None) -> list[AudioEvent]:
-        """Process a 16 kHz mono float32 chunk and publish any matched events."""
-        now = time.time() if timestamp is None else timestamp
-        if not self.vad.is_speech(chunk):
-            self._silence_count += 1
-            if self._silence_count >= self.config.silence_reset_chunks:
-                self.recognizer.reset()
-                self._silence_count = 0
-            return []
-
-        self._silence_count = 0
-        result = self.recognizer.accept_waveform(chunk)
+    def _handle_result(
+        self, result: tuple[str, float] | None, now: float
+    ) -> list[AudioEvent]:
         if result is None:
             return []
 
@@ -289,6 +301,8 @@ class KeywordSpotter:
             self.event_bus.publish(event)
             emitted.append(event)
             self.recognizer.reset()
+            self._in_speech = False
+            self._silence_count = 0
 
         if self._matches_any(transcript, self.config.cancel_phrases) and self._can_emit(
             AudioEventType.VOICE_CANCEL.value, now
@@ -302,5 +316,51 @@ class KeywordSpotter:
             self.event_bus.publish(event)
             emitted.append(event)
             self.recognizer.reset()
+            self._in_speech = False
+            self._silence_count = 0
 
+        return emitted
+
+    def _finalize_and_reset(self, now: float) -> list[AudioEvent]:
+        emitted: list[AudioEvent] = []
+        finalize_fn = getattr(self.recognizer, "finalize", None)
+        if callable(finalize_fn):
+            emitted.extend(self._handle_result(finalize_fn(), now))
+        self.recognizer.reset()
+        self._in_speech = False
+        self._silence_count = 0
+        return emitted
+
+    def flush(self, timestamp: float | None = None) -> list[AudioEvent]:
+        """Finalize any in-progress utterance (e.g. at end of a WAV file)."""
+        if not self._in_speech:
+            return []
+        now = time.time() if timestamp is None else timestamp
+        return self._finalize_and_reset(now)
+
+    def process_chunk(self, chunk: np.ndarray, timestamp: float | None = None) -> list[AudioEvent]:
+        """Process a 16 kHz mono float32 chunk and publish any matched events."""
+        now = time.time() if timestamp is None else timestamp
+        if self.vad.is_speech(chunk):
+            emitted: list[AudioEvent] = []
+            if not self._in_speech:
+                while self._pre_roll:
+                    pre_chunk = self._pre_roll.popleft()
+                    emitted.extend(
+                        self._handle_result(self.recognizer.accept_waveform(pre_chunk), now)
+                    )
+            self._in_speech = True
+            self._silence_count = 0
+            emitted.extend(self._handle_result(self.recognizer.accept_waveform(chunk), now))
+            return emitted
+
+        if not self._in_speech:
+            self._pre_roll.append(chunk)
+            return []
+
+        # Feed trailing silence chunks during hangover so ASR can finalize the utterance.
+        self._silence_count += 1
+        emitted = self._handle_result(self.recognizer.accept_waveform(chunk), now)
+        if self._in_speech and self._silence_count >= self.config.silence_reset_chunks:
+            emitted.extend(self._finalize_and_reset(now))
         return emitted

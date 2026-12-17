@@ -169,6 +169,57 @@ class TestAudioModule(unittest.TestCase):
         self.assertEqual(escalated, [a2.alert_id])
         mgr.shutdown()
 
+    def test_keyword_spotter_hangover_and_finalize(self) -> None:
+        class _FinalizeRecognizer:
+            model_version = "mock-finalize-v1"
+
+            def __init__(self) -> None:
+                self.chunks_seen = 0
+                self.finalized = False
+
+            def accept_waveform(self, chunk: np.ndarray) -> tuple[str, float] | None:
+                del chunk
+                self.chunks_seen += 1
+                return None
+
+            def finalize(self) -> tuple[str, float] | None:
+                self.finalized = True
+                return ("help me", 0.9) if self.chunks_seen >= 2 else None
+
+            def reset(self) -> None:
+                self.chunks_seen = 0
+
+        bus = EventBus()
+        vad = EnergyVAD(rms_threshold=0.05)
+        rec = _FinalizeRecognizer()
+        kws = KeywordSpotter(
+            vad=vad,
+            recognizer=rec,
+            event_bus=bus,
+            config=KeywordConfig(silence_reset_chunks=2, cooldown_seconds=0.0),
+        )
+        silence = np.zeros(512, dtype=np.float32)
+        speech = np.full(512, 0.2, dtype=np.float32)
+
+        # Leading silence is still gated by VAD
+        self.assertEqual(kws.process_chunk(silence, timestamp=1.0), [])
+        self.assertEqual(rec.chunks_seen, 0)
+
+        # Speech chunk enters _in_speech, then 2 hangover silence chunks finalize & emit
+        self.assertEqual(kws.process_chunk(speech, timestamp=1.1), [])
+        self.assertEqual(kws.process_chunk(silence, timestamp=1.2), [])
+        ev = kws.process_chunk(silence, timestamp=1.3)
+        self.assertTrue(rec.finalized)
+        self.assertEqual([e.event_type for e in ev], [AudioEventType.HELP_PHRASE.value])
+
+        # Flush at EOF also finalizes an in-progress utterance
+        rec.finalized = False
+        kws.process_chunk(speech, timestamp=2.0)
+        kws.process_chunk(speech, timestamp=2.1)
+        flushed = kws.flush(timestamp=2.2)
+        self.assertTrue(rec.finalized)
+        self.assertEqual([e.event_type for e in flushed], [AudioEventType.HELP_PHRASE.value])
+
 
 if __name__ == "__main__":
     unittest.main()

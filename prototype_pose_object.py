@@ -68,14 +68,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--pose-model",
         type=str,
-        default="yolo26n-pose.pt",
+        default="fall-detection-yolo26-pose-v2.pt",
         help="YOLO pose model weights (default: yolo26n-pose.pt).",
     )
     parser.add_argument(
         "--obj-model",
         type=str,
-        default="yolo26n.pt",
-        help="YOLO object detection model weights (default: yolo26n.pt).",
+        default="yolo26s.pt",
+        help="YOLO object detection model weights (default: yolo26s.pt).",
     )
     parser.add_argument(
         "--obj-stride",
